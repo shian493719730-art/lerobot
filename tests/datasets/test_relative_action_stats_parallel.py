@@ -104,8 +104,10 @@ def test_relative_stats_matches_serial(workers):
         np.testing.assert_array_equal(actual[key], expected[key], err_msg=key)
 
 
-@pytest.mark.parametrize("failing_stage", ["worker", "reducer"])
-def test_relative_stats_cancels_queued_work_on_error(monkeypatch, failing_stage):
+@pytest.mark.parametrize(("failing_stage", "failed_batch"), [("worker", 0), ("reducer", 0), ("worker", 1)])
+def test_relative_stats_cancels_queued_work_on_error(
+    monkeypatch: pytest.MonkeyPatch, failing_stage: str, failed_batch: int
+) -> None:
     futures = []
     failure = RuntimeError(f"{failing_stage} failed")
 
@@ -126,12 +128,19 @@ def test_relative_stats_cancels_queued_work_on_error(monkeypatch, failing_stage)
 
         def submit(self, fn, *args):
             future = concurrent.futures.Future()
-            if not futures:
+            index = len(futures)
+            if index == 0 and failed_batch == 1:
+                # Keep the first result pending until the second worker fails.
+                assert future.set_running_or_notify_cancel()
+                self.first_result = fn(*args)
+            elif index == failed_batch:
                 if failing_stage == "worker":
                     future.set_exception(failure)
                 else:
                     future.set_result(fn(*args))
-            elif len(futures) == 1:
+                if failed_batch == 1:
+                    futures[0].set_result(self.first_result)
+            elif index == failed_batch + 1:
                 assert future.set_running_or_notify_cancel()
             futures.append(future)
             return future
@@ -147,9 +156,10 @@ def test_relative_stats_cancels_queued_work_on_error(monkeypatch, failing_stage)
         compute_stats.compute_relative_action_stats(data, features, chunk_size=1, num_workers=2)
 
     assert caught.value is failure
-    assert len(futures) == 4
-    assert futures[1].running()
-    assert all(future.cancelled() for future in futures[2:])
+    # Reducing the first batch may refill one slot before the failure is observed.
+    assert 4 <= len(futures) <= 4 + failed_batch
+    assert futures[failed_batch + 1].running()
+    assert all(future.cancelled() for future in futures[failed_batch + 2 :])
 
 
 def test_relative_stats_cancels_work_queued_before_submit_raises(monkeypatch):
